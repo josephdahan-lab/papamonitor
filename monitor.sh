@@ -105,6 +105,15 @@ send_alert() {
 
 echo "$(date '+%F %T') | monitor started (pid $$)" >> "$LOGFILE"
 
+# Uptime records (uptimes.tsv): import every boot the journal still has —
+# this also sets the exact end of the previous boot — then keep the running
+# boot's record current every loop. Failures are logged, never fatal.
+record_uptime() {
+    python3 "$SCRIPT_DIR/uptimes.py" record "$@" 2>>"$LOGFILE" || \
+        echo "$(date '+%F %T') | WARNING: uptime record failed" >> "$LOGFILE"
+}
+record_uptime --journal
+
 NUM_CORES=$(nproc)
 
 while true; do
@@ -127,6 +136,8 @@ while true; do
         "$mem_used" "$mem_total" "$mem_pct" \
         "$disk_pct" "$disk_avail" \
         "$wifi_part" "$uptime_str" >> "$LOGFILE"
+
+    record_uptime
 
     # --- threshold checks ---
 

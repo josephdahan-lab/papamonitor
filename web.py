@@ -6,6 +6,8 @@ import os
 import re
 from datetime import datetime, timedelta
 
+import uptimes
+
 PORT = 8088
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MONITOR_LOG = os.path.join(SCRIPT_DIR, "monitor.log")
@@ -225,6 +227,25 @@ def get_boots():
         pass
     jctl = run_cmd("journalctl --list-boots --no-pager 2>/dev/null")
     return {"log": boots, "journalctl": jctl}
+
+def get_uptimes(n=10):
+    """Longest uptimes from uptimes.tsv (written by monitor.sh), plus where the
+    running boot ranks and how long until it beats the record."""
+    try:
+        rows = uptimes.ranked()
+    except Exception:
+        rows = []
+    fmt = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    def out(r):
+        return {"rank": r["rank"], "uptime": format_uptime(r["seconds"]),
+                "start": fmt(r["start"]), "end": None if r["current"] else fmt(r["end"]),
+                "kernel": r["kernel"], "current": r["current"]}
+    cur = next((r for r in rows if r["current"]), None)
+    res = {"top": [out(r) for r in rows[:n]], "total": len(rows),
+           "current": out(cur) if cur else None, "to_record": None}
+    if cur and rows[0] is not cur:
+        res["to_record"] = format_uptime(rows[0]["seconds"] - cur["seconds"])
+    return res
 
 WATCHED_SERVICES = [
     {"name": "Jellyfin",    "port": 8096, "container": "jellyfin",      "install_path": os.path.expanduser("~/jellyfin")},
@@ -484,6 +505,15 @@ HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card full-width">
+    <h2>Longest Uptimes</h2>
+    <div id="uptime-now" style="font-size:13px;margin-bottom:8px;"></div>
+    <table>
+      <thead><tr><th>#</th><th>Uptime</th><th>Started</th><th>Ended</th><th>Kernel</th></tr></thead>
+      <tbody id="uptimes"></tbody>
+    </table>
+  </div>
+
+  <div class="card full-width">
     <h2>Boot History</h2>
     <div id="boots" style="font-size:12px;"></div>
   </div>
@@ -670,6 +700,22 @@ async function refresh() {
     if (d.boots.journalctl) { bhtml += '<pre style="color:#888;margin-top:8px;font-size:11px">' + d.boots.journalctl + '</pre>'; }
     document.getElementById('boots').innerHTML = bhtml || '<span style="color:#666">No boot records yet</span>';
 
+    // longest uptimes
+    const u = d.uptimes;
+    let unow = '<span style="color:#666">No uptime records yet</span>';
+    if (u.current) {
+      unow = 'This boot: <b>' + u.current.uptime + '</b> &middot; #' + u.current.rank + ' of ' + u.total + ' boots &middot; ' +
+        (u.to_record ? u.to_record + ' more to beat the record' : '<span class="badge badge-ok">RECORD</span>');
+    }
+    document.getElementById('uptime-now').innerHTML = unow;
+    let uhtml = '';
+    for (const r of u.top) {
+      const ended = r.current ? '<span class="badge badge-ok">RUNNING</span>' : r.end;
+      uhtml += '<tr' + (r.current ? ' style="background:#16251a"' : '') + '><td>' + r.rank + '</td><td style="font-weight:600">' +
+        r.uptime + '</td><td>' + r.start + '</td><td>' + ended + '</td><td>' + (r.kernel || '—') + '</td></tr>';
+    }
+    document.getElementById('uptimes').innerHTML = uhtml;
+
     // services
     let shtml = '';
     const host = location.hostname;
@@ -798,6 +844,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "history": get_log_history(120),
                 "old_history": get_old_log_history(1500),
                 "boots": get_boots(),
+                "uptimes": get_uptimes(),
                 "warnings": get_warnings(),
             })
         elif self.path == "/api/config":

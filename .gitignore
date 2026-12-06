@@ -9,3 +9,5 @@ __pycache__/
 monitor.log.*
 watchdog.log
 *.bak.*
+uptimes.tsv
+uptimes.tsv.tmp.*

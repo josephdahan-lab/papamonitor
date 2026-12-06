@@ -17,6 +17,8 @@ but works standalone on any Pi or Linux box.
   the interface when the router stops responding)
 - **Boot classification** — detects clean reboot, power loss, kernel crash, or
   power issues from the previous boot's journal
+- **Uptime records** — keeps how long every boot stayed up (`uptimes.tsv`) and
+  shows the longest ones, and where the running boot ranks, on the dashboard
 - **Email alerts** — via msmtp with per-issue cooldown to avoid spam
 - **Web dashboard** — dark-themed, auto-refreshing, mobile-friendly UI on port 8088
   with live stats, historical charts, and a settings editor
@@ -204,6 +206,7 @@ papamonitor/
 ├── papawatchdog.service          # Watchdog systemd unit
 ├── papawatchdog.timer            # Watchdog 2-minute timer
 ├── boot_check.sh                 # Boot classifier
+├── uptimes.py                    # Uptime records (uptimes.tsv), longest uptimes
 ├── logrotate.conf                # Log rotation template
 ├── papamonitor.service           # systemd unit templates
 ├── papamonitor-web.service       #   (paths patched by setup.sh)
@@ -211,6 +214,10 @@ papamonitor/
 ```
 
 ## Changelog
+
+### v2.7 (2026-12-06)
+- Uptime records: `monitor.sh` keeps one line per boot in `uptimes.tsv` (boot id, start, last seen, kernel), updated every loop, so a boot keeps the uptime it reached even after a crash or power loss. At startup it imports every boot the journal still has (with its kernel), which also sets the exact end of the previous boot; once in the file, boots outlive journal rotation. The import needs `journalctl --list-boots -o json` (works on precision, systemd 255); where that is not supported it is skipped and records start from the first run
+- New **Longest Uptimes** card: the 10 longest boots, the running boot's rank and how long until it beats the record. `python3 uptimes.py top` prints the same list in a terminal
 
 ### v2.6 (2026-11-24)
 - `EXTRA_SERVICES` accepts `host:port` to watch a service on another machine, e.g. `MaxiStreams|maxistreams:80|/` on precision. The dashboard links to that host and shows no PID or uptime; the watchdog alerts only, after waiting 30s for the other host's own watchdog to restart it
