@@ -27,6 +27,15 @@ echo "    user:  $TARGET_USER  (home: $TARGET_HOME)"
 echo "═══════════════════════════════════════════════════"
 echo
 
+# This host's settings live in monitor.conf, which is not in git; start it
+# from the defaults, owned by the user the services run as (the web UI
+# rewrites it).
+if [ ! -f "$REPO_DIR/monitor.conf" ]; then
+    install -m 644 -o "$TARGET_USER" -g "$(id -gn "$TARGET_USER")" \
+        "$REPO_DIR/monitor.conf.example" "$REPO_DIR/monitor.conf"
+    echo "Created monitor.conf from monitor.conf.example"
+fi
+
 # ── 1. Install msmtp for email alerts (if not present) ─────────────────────
 if ! command -v msmtp &>/dev/null; then
     echo "[1/5] Installing msmtp for email alerts..."
@@ -49,7 +58,7 @@ fi
 
 # ── 3. Install logrotate config ────────────────────────────────────────────
 echo "[3/5] Installing logrotate config..."
-sed "s|/home/joseph/monitor|$REPO_DIR|g; s|/home/joseph/papaframe|$TARGET_HOME/papaframe|g" \
+sed "s|/home/joseph/monitor|$REPO_DIR|g; s|/home/joseph/papaframe|$TARGET_HOME/papaframe|g; s|su joseph joseph|su $TARGET_USER $(id -gn "$TARGET_USER")|g" \
     "$REPO_DIR/logrotate.conf" > /etc/logrotate.d/pi-monitor
 
 # ── 4. Install systemd units ──────────────────────────────────────────────
@@ -84,7 +93,8 @@ echo "=== Next steps ==="
 echo "1. Configure msmtp (if not done yet):"
 echo "     sudo nano /etc/msmtprc"
 echo "   Test:  echo 'test' | msmtp your@email.com"
-echo "2. Edit monitor.conf thresholds (optional):"
+echo "2. Edit monitor.conf thresholds (optional; it is this host's own file,"
+echo "   not in git, so pulls never change it):"
 echo "     nano $REPO_DIR/monitor.conf"
 echo "3. Open the dashboard at http://$(hostname -I | awk '{print $1}'):8088"
 echo "   The Settings card lets you toggle email alerts and tune thresholds"

@@ -5,6 +5,8 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# monitor.conf is this host's own copy (not in git); start from the defaults.
+[ -f "$SCRIPT_DIR/monitor.conf" ] || cp "$SCRIPT_DIR/monitor.conf.example" "$SCRIPT_DIR/monitor.conf"
 source "$SCRIPT_DIR/monitor.conf"
 
 WATCHDOG_LOG="$SCRIPT_DIR/watchdog.log"

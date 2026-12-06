@@ -7,8 +7,12 @@ One line per boot in uptimes.tsv (tab separated, no header):
 
 start and end are epoch seconds. For the running boot, end is the last time
 monitor.sh recorded it (every INTERVAL), so after a crash or power loss the
-boot still keeps the uptime it reached. kernel is empty for boots imported
-from the journal.
+boot still keeps the uptime it reached. kernel is empty for boots the journal
+cannot name a kernel for.
+
+monitor.sh writes the same format itself, in awk (record_uptime), for the
+per-loop update: starting Python every minute costs ~1 s of CPU on a Pi Zero.
+Keep the two in step if the format changes.
 
     python3 uptimes.py record            # update the running boot
     python3 uptimes.py record --journal  # also import every boot the journal

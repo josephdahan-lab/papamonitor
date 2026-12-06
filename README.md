@@ -84,9 +84,13 @@ echo "Test from papamonitor" | msmtp your-email@example.com
 
 ### 3. Review thresholds (optional)
 
-Edit `monitor.conf` before installing if you want to change the defaults:
+Each host keeps its settings in `monitor.conf`, its own file that is not in
+git, so pulling a new version never changes them. It starts as a copy of
+`monitor.conf.example` (the defaults below): `setup.sh` creates it, and so does
+any script that finds it missing. To change the defaults before installing:
 
 ```bash
+cp monitor.conf.example monitor.conf
 nano monitor.conf
 ```
 
@@ -200,7 +204,8 @@ sudo systemctl enable --now papawatchdog.timer
 papamonitor/
 ├── setup.sh                      # Installer (run with sudo)
 ├── monitor.sh                    # Main monitor loop
-├── monitor.conf                  # Thresholds and settings
+├── monitor.conf.example          # Default settings (in git)
+├── monitor.conf                  # This host's settings (not in git, made from the example)
 ├── web.py                        # Web dashboard server
 ├── watchdog.sh                   # Service health checker with auto-restart
 ├── papawatchdog.service          # Watchdog systemd unit
@@ -214,6 +219,11 @@ papamonitor/
 ```
 
 ## Changelog
+
+### v2.8 (2026-12-06)
+- `monitor.conf` is no longer in git, so pulls never overwrite a host's settings (until now each host's edits conflicted with the committed copy, which also carried precision's `EXTRA_SERVICES`). The defaults ship as `monitor.conf.example`; `setup.sh`, `monitor.sh`, `watchdog.sh` and `boot_check.sh` create `monitor.conf` from it when missing. **Upgrading a checkout:** copy `monitor.conf` aside, `git checkout -- monitor.conf`, pull, then copy it back (the pull deletes the tracked file)
+- The per-loop uptime record is done in awk inside `monitor.sh` instead of starting Python every minute (0.9 s of CPU each time on a Pi Zero); `uptimes.py` still imports the journal's boots once at startup
+- logrotate config: `su <user> <group>` in both blocks, so root's logrotate rotates these logs as their owner. Without it, logrotate skips logs in a group-writable directory (the default for a cloned repo) and `logrotate.service` fails every day on Debian / Raspberry Pi OS (Ubuntu sets a global `su` and was not affected). Re-run `setup.sh`, or reinstall `/etc/logrotate.d/pi-monitor`, to apply it
 
 ### v2.7 (2026-12-06)
 - Uptime records: `monitor.sh` keeps one line per boot in `uptimes.tsv` (boot id, start, last seen, kernel), updated every loop, so a boot keeps the uptime it reached even after a crash or power loss. At startup it imports every boot the journal still has (with its kernel), which also sets the exact end of the previous boot; once in the file, boots outlive journal rotation. The import needs `journalctl --list-boots -o json` (works on precision, systemd 255); where that is not supported it is skipped and records start from the first run

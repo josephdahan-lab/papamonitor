@@ -2,6 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# monitor.conf is this host's own copy (not in git); start from the defaults.
+[ -f "$SCRIPT_DIR/monitor.conf" ] || cp "$SCRIPT_DIR/monitor.conf.example" "$SCRIPT_DIR/monitor.conf"
 source "$SCRIPT_DIR/monitor.conf"
 
 mkdir -p "$STATEDIR"
@@ -105,14 +107,40 @@ send_alert() {
 
 echo "$(date '+%F %T') | monitor started (pid $$)" >> "$LOGFILE"
 
-# Uptime records (uptimes.tsv): import every boot the journal still has —
-# this also sets the exact end of the previous boot — then keep the running
-# boot's record current every loop. Failures are logged, never fatal.
-record_uptime() {
-    python3 "$SCRIPT_DIR/uptimes.py" record "$@" 2>>"$LOGFILE" || \
-        echo "$(date '+%F %T') | WARNING: uptime record failed" >> "$LOGFILE"
+# Uptime records (uptimes.tsv, format in uptimes.py). At startup uptimes.py
+# imports every boot the journal still has — this also sets the exact end of
+# the previous boot. Every loop, record_uptime keeps the running boot's line
+# current in awk: starting Python each minute costs ~1 s of CPU on a Pi Zero.
+# Failures are logged, never fatal.
+UPTIMES="$SCRIPT_DIR/uptimes.tsv"
+BOOT_ID=$(tr -d '-' < /proc/sys/kernel/random/boot_id)  # journal style, no dashes
+BOOT_TIME=$(awk '/^btime /{print $2}' /proc/stat)
+KERNEL=$(uname -r)
+
+uptime_failed() {
+    echo "$(date '+%F %T') | WARNING: uptime record failed" >> "$LOGFILE"
 }
-record_uptime --journal
+
+record_uptime() {
+    local tmp="$UPTIMES.tmp.$$" src="$UPTIMES"
+    [ -f "$src" ] || src=/dev/null  # first record: no file yet
+    # Same merge as uptimes.py: earliest start, latest end, first known kernel.
+    # Every write is inside the if, so a failure is logged, not fatal (set -e).
+    if awk -F'\t' -v OFS='\t' -v id="$BOOT_ID" -v bt="$BOOT_TIME" -v now="$(date +%s)" -v k="$KERNEL" '
+            $1 == id { if (bt + 0 < $2 + 0) $2 = bt
+                       if (now + 0 > $3 + 0) $3 = now
+                       if ($4 == "") $4 = k
+                       found = 1 }
+            { print }
+            END { if (!found) print id, bt, now, k }' "$src" > "$tmp" 2>>"$LOGFILE" \
+       && mv "$tmp" "$UPTIMES"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    uptime_failed
+}
+
+python3 "$SCRIPT_DIR/uptimes.py" record --journal 2>>"$LOGFILE" || uptime_failed
 
 NUM_CORES=$(nproc)
 

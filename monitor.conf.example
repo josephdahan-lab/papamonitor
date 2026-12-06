@@ -1,5 +1,10 @@
 # Monitor Configuration
 # --------------------
+#
+# Defaults. Each host keeps its own copy as monitor.conf, which is not in git
+# (so pulls never touch it): monitor.sh, watchdog.sh, boot_check.sh and
+# setup.sh copy this file to monitor.conf when it is missing. Edit
+# monitor.conf, or use the dashboard's Settings card — not this file.
 
 # Email alerts (requires msmtp — see setup instructions in README)
 EMAIL_ENABLED=true
@@ -43,7 +48,7 @@ INTERVAL=60
 # (shown on the dashboard, alert only — that host's own watchdog restarts it).
 # Examples: EXTRA_SERVICES="MaxiStreams|80|/"
 #           EXTRA_SERVICES="MaxiStreams|maxistreams:80|/"
-EXTRA_SERVICES="MaxiStreams|maxistreams:80|/"
+EXTRA_SERVICES=""
 
 # Log file — defaults to the repo directory. Override if you cloned
 # to a non-standard location.

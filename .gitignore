@@ -11,3 +11,4 @@ watchdog.log
 *.bak.*
 uptimes.tsv
 uptimes.tsv.tmp.*
+monitor.conf
