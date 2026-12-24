@@ -31,6 +31,17 @@ EDITABLE_CONFIG = [
     ("INTERVAL",          "int",  "Poll interval (s)", "Seconds between monitor checks."),
 ]
 
+# monitor.conf is sourced by the shell scripts, so a value must never be able
+# to hold shell syntax: text settings only take the characters listed here,
+# and numbers must be inside their range.
+SAFE_TEXT = {"EMAIL_TO": re.compile(r"[A-Za-z0-9._%+@,-]{0,254}")}
+LIMITS = {
+    "EMAIL_COOLDOWN": (0, 604800), "TEMP_WARN": (1, 150), "TEMP_CRIT": (1, 150),
+    "MEM_WARN": (1, 100), "DISK_WARN": (1, 100), "DISK_CRIT": (1, 100),
+    "CPU_LOAD_WARN": (0.01, 100), "WIFI_WARN": (-120, 0), "INTERVAL": (5, 86400),
+}
+MAX_BODY = 64 * 1024
+
 def read_config():
     """Parse monitor.conf into a {key: value} dict. Unknown lines ignored."""
     cfg = {}
@@ -52,23 +63,28 @@ def write_config(updates):
     """Rewrite monitor.conf, replacing only whitelisted keys. Preserves all
     other lines/comments verbatim so user formatting survives a save."""
     allowed = {k: t for k, t, _, _ in EDITABLE_CONFIG}
-    # Coerce + validate types before touching disk.
+    # Coerce + validate before touching disk; ValueError names the bad setting.
     clean = {}
     for k, raw in updates.items():
         if k not in allowed:
             continue
         t = allowed[k]
-        try:
-            if t == "bool":
-                clean[k] = "true" if str(raw).lower() in ("true", "1", "yes", "on") else "false"
-            elif t == "int":
-                clean[k] = str(int(raw))
-            elif t == "float":
-                clean[k] = str(float(raw))
-            else:
-                clean[k] = str(raw).replace('"', '')
-        except Exception:
-            continue
+        if t == "bool":
+            clean[k] = "true" if str(raw).lower() in ("true", "1", "yes", "on") else "false"
+        elif t in ("int", "float"):
+            try:
+                num = int(raw) if t == "int" else float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{k} must be a number") from None
+            low, high = LIMITS[k]
+            if not low <= num <= high:  # also refuses nan and inf
+                raise ValueError(f"{k} must be between {low} and {high}")
+            clean[k] = str(num)
+        else:
+            text = str(raw).strip()
+            if not SAFE_TEXT[k].fullmatch(text):
+                raise ValueError(f"{k} has characters that are not allowed")
+            clean[k] = text
 
     if not os.path.exists(CONFIG_FILE):
         return False
@@ -375,7 +391,7 @@ def get_warnings(lines=200):
     return warnings[-30:]
 
 
-HTML = """<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -538,6 +554,8 @@ HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+
 function barColor(pct) {
   if (pct < 60) return 'green';
   if (pct < 80) return 'yellow';
@@ -630,7 +648,7 @@ async function refresh() {
     const thr = d.live.throttled;
     const thrEl = document.getElementById('s-throttled');
     if (thr === '0x0') { thrEl.innerHTML = '<span class="badge badge-ok">None</span>'; }
-    else { thrEl.innerHTML = '<span class="badge badge-crit">' + thr + '</span>'; }
+    else { thrEl.innerHTML = '<span class="badge badge-crit">' + esc(thr) + '</span>'; }
 
     const temp = parseFloat(d.live.temp) || 0;
     document.getElementById('s-temp').textContent = temp + '°C';
@@ -661,8 +679,8 @@ async function refresh() {
     for (const dk of d.live.disks) {
       const c = barColor(dk.pct);
       dhtml += '<div class="disk-entry">' +
-        '<div class="disk-header"><span>' + dk.device + ' → ' + dk.mount + ' (' + dk.fstype + ')</span>' +
-        '<span>' + dk.used + ' / ' + dk.size + ' (' + dk.pct + '%)</span></div>' +
+        '<div class="disk-header"><span>' + esc(dk.device) + ' → ' + esc(dk.mount) + ' (' + esc(dk.fstype) + ')</span>' +
+        '<span>' + esc(dk.used) + ' / ' + esc(dk.size) + ' (' + dk.pct + '%)</span></div>' +
         '<div class="bar-container"><div class="bar ' + c + '" style="width:' + Math.max(dk.pct,3) + '%">' + dk.pct + '%</div></div></div>';
     }
     document.getElementById('drives').innerHTML = dhtml;
@@ -670,7 +688,7 @@ async function refresh() {
     // procs
     let phtml = '';
     for (const p of d.live.top_procs) {
-      phtml += '<tr><td>' + p.pid + '</td><td>' + p.user + '</td><td>' + p.cpu + '</td><td>' + p.mem + '</td><td>' + p.cmd + '</td></tr>';
+      phtml += '<tr><td>' + esc(p.pid) + '</td><td>' + esc(p.user) + '</td><td>' + esc(p.cpu) + '</td><td>' + esc(p.mem) + '</td><td>' + esc(p.cmd) + '</td></tr>';
     }
     document.getElementById('procs').innerHTML = phtml;
 
@@ -694,10 +712,10 @@ async function refresh() {
         const cls = b.includes('UNEXPECTED') || b.includes('CRASH') || b.includes('POWER') ? 'badge-crit' :
                     b.includes('USER_REBOOT') || b.includes('USER_SHUTDOWN') ? 'badge-ok' : 'badge-warn';
         bhtml += '<div class="warn-line"><span class="badge ' + cls + '">' +
-          (b.match(/BOOT: (\w+)/)||[,''])[1] + '</span> ' + b + '</div>';
+          (b.match(/BOOT: (\w+)/)||[,''])[1] + '</span> ' + esc(b) + '</div>';
       }
     }
-    if (d.boots.journalctl) { bhtml += '<pre style="color:#888;margin-top:8px;font-size:11px">' + d.boots.journalctl + '</pre>'; }
+    if (d.boots.journalctl) { bhtml += '<pre style="color:#888;margin-top:8px;font-size:11px">' + esc(d.boots.journalctl) + '</pre>'; }
     document.getElementById('boots').innerHTML = bhtml || '<span style="color:#666">No boot records yet</span>';
 
     // longest uptimes
@@ -712,7 +730,7 @@ async function refresh() {
     for (const r of u.top) {
       const ended = r.current ? '<span class="badge badge-ok">RUNNING</span>' : r.end;
       uhtml += '<tr' + (r.current ? ' style="background:#16251a"' : '') + '><td>' + r.rank + '</td><td style="font-weight:600">' +
-        r.uptime + '</td><td>' + r.start + '</td><td>' + ended + '</td><td>' + (r.kernel || '—') + '</td></tr>';
+        r.uptime + '</td><td>' + r.start + '</td><td>' + ended + '</td><td>' + esc(r.kernel || '—') + '</td></tr>';
     }
     document.getElementById('uptimes').innerHTML = uhtml;
 
@@ -727,18 +745,18 @@ async function refresh() {
       let nameCell;
       if (s.status === 'up') {
         const url = 'http://' + (s.host || host) + (s.port === 80 ? '' : ':' + s.port) + '/';
-        nameCell = '<a href="' + url + '" target="_blank" style="color:var(--accent);text-decoration:none;font-weight:600;">' + s.name + '</a>';
+        nameCell = '<a href="' + esc(url) + '" target="_blank" style="color:var(--accent);text-decoration:none;font-weight:600;">' + esc(s.name) + '</a>';
       } else {
-        nameCell = '<span style="font-weight:600;">' + s.name + '</span>';
+        nameCell = '<span style="font-weight:600;">' + esc(s.name) + '</span>';
       }
-      shtml += '<tr><td>' + nameCell + '</td><td>' + (s.host ? s.host + ':' : '') + s.port + '</td><td>' + badge + '</td><td>' + (s.pid || '—') + '</td><td>' + (s.uptime || '—') + '</td></tr>';
+      shtml += '<tr><td>' + nameCell + '</td><td>' + (s.host ? esc(s.host) + ':' : '') + s.port + '</td><td>' + badge + '</td><td>' + esc(s.pid || '—') + '</td><td>' + esc(s.uptime || '—') + '</td></tr>';
     }
     document.getElementById('services').innerHTML = shtml;
 
     // warnings
     let whtml = '';
     for (const w of d.warnings) {
-      whtml += '<div class="warn-line">' + w + '</div>';
+      whtml += '<div class="warn-line">' + esc(w) + '</div>';
     }
     document.getElementById('warnings').innerHTML = whtml || '<span style="color:#666">No recent warnings</span>';
 
@@ -767,7 +785,7 @@ async function loadSettings() {
         const t = (f.type === 'int' || f.type === 'float') ? 'number' : 'text';
         const step = f.type === 'float' ? '0.01' : '1';
         input = '<input type="' + t + '" ' + (t==='number'?'step="'+step+'"':'') +
-          ' data-key="' + f.key + '" data-type="' + f.type + '" value="' + String(v).replace(/"/g,'&quot;') +
+          ' data-key="' + f.key + '" data-type="' + f.type + '" value="' + esc(v) +
           '" style="background:#222;border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:4px;font-family:inherit;font-size:13px;width:100%;box-sizing:border-box;">';
       }
       html += '<div style="display:flex;flex-direction:column;gap:4px;">' +
@@ -825,8 +843,26 @@ loadSettings();
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 30  # a client that stops talking must not hold a thread forever
+
     def log_message(self, format, *args):
         pass
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _same_site(self):
+        """A change must come from this page, not from another website open in
+        the same browser: JSON only (other sites need a permission this server
+        never gives) and, when the browser says where it comes from, our host."""
+        if self.headers.get_content_type() != "application/json":
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or origin.split("://", 1)[-1] == self.headers.get("Host")
 
     def _json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -865,13 +901,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/config":
-            length = int(self.headers.get("Content-Length", 0) or 0)
+            if not self._same_site():
+                self._json(403, {"error": "refused: not sent by this page"})
+                return
             try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= MAX_BODY:
+                    self._json(413, {"error": "too large"})
+                    return
                 body = json.loads(self.rfile.read(length).decode() or "{}")
-            except Exception:
+                ok = write_config(body if isinstance(body, dict) else {})
+            except json.JSONDecodeError:
                 self._json(400, {"error": "invalid JSON"})
                 return
-            ok = write_config(body if isinstance(body, dict) else {})
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+                return
             if not ok:
                 self._json(500, {"error": "config file missing"})
                 return
@@ -887,7 +932,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Monitor dashboard running on http://0.0.0.0:{PORT}")
     try:
         server.serve_forever()
