@@ -63,12 +63,16 @@ sed "s|/home/joseph/monitor|$REPO_DIR|g; s|/home/joseph/papaframe|$TARGET_HOME/p
 
 # ── 4. Install systemd units ──────────────────────────────────────────────
 echo "[4/5] Installing systemd units..."
-for unit in papamonitor.service papamonitor-web.service papamonitor-boot-check.service papawatchdog.service papawatchdog.timer; do
+for unit in papamonitor.service papamonitor-web.service papamonitor-boot-check.service papawatchdog.service papawatchdog.timer papaoutside.service papaoutside.timer; do
     sed "s|/home/joseph/monitor|$REPO_DIR|g; s|User=joseph|User=$TARGET_USER|g; s|crontab -u joseph|crontab -u $TARGET_USER|g; s|HOME=/home/joseph|HOME=$TARGET_HOME|g" \
         "$REPO_DIR/$unit" > "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
 systemctl enable --now papamonitor papamonitor-web papamonitor-boot-check papawatchdog.timer
+# The hourly check of outside services only makes sense where an app uses them.
+for app in papastuff paparecipes papasecurity papabackup papastreams; do
+    if [ -d "$TARGET_HOME/$app" ]; then systemctl enable --now papaoutside.timer; break; fi
+done
 # boot-check is one-shot — re-run it now so the current boot gets classified
 # without waiting for the next reboot.
 systemctl start papamonitor-boot-check || true

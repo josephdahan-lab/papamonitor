@@ -22,11 +22,14 @@ mkdir -p "$STATEDIR"
 SERVICES=(
     "jellyfin|8096|/health|/usr/lib/jellyfin|sudo systemctl restart jellyfin.service"
     "immich|2283|/api/server/ping|/home/joseph/immich-app|sudo docker restart immich_server || (cd /home/joseph/immich-app && sudo docker compose up -d)"
-    "papabackup|9999|/|/home/joseph/papabackup|sudo systemctl restart papabackup.service"
-    "papamonitor|8088|/api/config||sudo systemctl restart papamonitor-web.service"
-    "papastuff|80|/|/home/joseph/papastuff|sudo systemctl restart papastuff.service"
-    "papastreams|3000|/|/home/joseph/papastreams|sudo systemctl restart papastreams.service"
-    "papabookmarks|6001|/|/home/joseph/papabookmarks|sudo systemctl restart papabookmarks.service"
+    "papabackup|9999|/api/health|/home/joseph/papabackup|sudo systemctl restart papabackup.service"
+    "papamonitor|8088|/api/health||sudo systemctl restart papamonitor-web.service"
+    "papastuff|80|/api/health|/home/joseph/papastuff|sudo systemctl restart papastuff.service"
+    "papastreams|3000|/api/health|/home/joseph/papastreams|sudo systemctl restart papastreams.service"
+    "papabookmarks|6001|/api/health|/home/joseph/papabookmarks|sudo systemctl restart papabookmarks.service"
+    "paparecipes|6002|/api/health|/home/joseph/paparecipes|sudo systemctl restart paparecipes.service"
+    "papasecurity|9998|/api/health|/home/joseph/papasecurity|sudo systemctl restart papasecurity.service"
+    "papalogin|9997|/papa/api/health|/home/joseph/papalogin/data|sudo systemctl restart papalogin.service"
 )
 
 # Host-specific services from monitor.conf:
@@ -43,8 +46,7 @@ for _e in "${_extra[@]}"; do
 done
 
 MAX_RETRIES=2
-# web.py is single-threaded and /api/stats can take several seconds, so
-# give services a bit of slack before declaring them down.
+# Give services a bit of slack before declaring them down.
 CHECK_TIMEOUT=10
 # Time to wait after a restart before re-checking (immich takes ~30s to boot).
 RESTART_GRACE=30
@@ -57,7 +59,10 @@ check_service() {
     local port="$1"   # "port" for this host, or "host:port" for another one
     local path="$2"
     [[ "$port" == *:* ]] || port="localhost:${port}"
-    curl -sf --max-time "$CHECK_TIMEOUT" -o /dev/null "http://${port}${path}" 2>/dev/null
+    local code
+    code=$(curl -s --max-time "$CHECK_TIMEOUT" -o /dev/null -w '%{http_code}' "http://${port}${path}" 2>/dev/null)
+    # An older version of an app has no /api/health and answers 404: it is running, so it must not be restarted.
+    [[ "$code" =~ ^[23] || ( "$path" == /api/health && "$code" == 404 ) ]]
 }
 
 restart_service() {

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the outside services of the Papa apps every hour
+
+[Timer]
+OnCalendar=*:17
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

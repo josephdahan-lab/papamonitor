@@ -1,0 +1,7 @@
+{
+  "name": "papamonitor-pagecheck",
+  "private": true,
+  "description": "Opens the pages of the Papa apps in a real browser once a day",
+  "scripts": { "setup": "playwright install chromium --only-shell" },
+  "dependencies": { "playwright": "1.66.1" }
+}

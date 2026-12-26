@@ -1,0 +1,14 @@
+[Unit]
+Description=papaMonitor - checks the outside services and pages of the Papa apps
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=joseph
+Environment=HOME=/home/joseph
+WorkingDirectory=/home/joseph/monitor
+ExecStart=/usr/bin/python3 /home/joseph/monitor/outside.py
+Nice=10
+MemoryMax=2G
+TimeoutStartSec=15min

@@ -73,8 +73,15 @@ password       your-app-password
 Lock down permissions:
 
 ```bash
-sudo chmod 600 /etc/msmtprc
+sudo touch /var/log/msmtp.log
+sudo chgrp $(id -gn) /etc/msmtprc /var/log/msmtp.log
+sudo chmod 640 /etc/msmtprc
+sudo chmod 660 /var/log/msmtp.log
 ```
+
+The monitor runs as your user, so your group must be able to read the file. With
+`chmod 600` for root only, a test with `sudo` works but no alert is ever sent
+(`monitor.log` then says "account default not found").
 
 Test it:
 
@@ -198,6 +205,32 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now papawatchdog.timer
 ```
 
+## Outside services and pages
+
+The watchdog above only knows whether the apps on this server run. `outside.py` (hourly, `papaoutside.timer`) looks after the rest, for the Papa apps that are installed here:
+
+- **Outside services, every hour** (some every 6 or 24 hours, to be polite): asks each one for one small thing, with the request the app itself makes, and checks that the answer is *right*. OpenStreetMap once answered `200 OK` with a picture that said "Access blocked", so an answer alone proves nothing.
+- **The real pages, once a day** (after 11:00 UTC) and within an hour after a file of an app changed: `pagecheck/check.js` logs in as somebody who may only look, opens the main page of each app in a real browser, and looks for refused or missing pictures, files that don't load, errors and parts that stay empty. It blocks everything that would change something or start the radio.
+
+Two failures in a row send one email, and another one says that it works again. When nothing at all answers, it is our own internet and no service is judged. Nothing is restarted. The results are on the dashboard, under *Outside services and pages*.
+
+```bash
+python3 outside.py --now       # check everything now, print it, remember nothing, send nothing
+python3 outside.py --pages     # the same, with the pages
+python3 -m unittest test_outside
+```
+
+To watch another service, write a small function in `outside.py` and add a line to `SERVICES`; for another page, a line in `PAGES` in `pagecheck/check.js`.
+
+The page check is optional (Node, about 300 MB for the browser) and runs only where it is set up:
+
+```bash
+cd pagecheck && npm install && npm run setup
+node account.js                # makes the PapaLogin account "pagecheck"; its password goes to ~/.config/papamonitor/pagecheck.json
+```
+
+**Limits:** it tests one example per service. Instagram, TikTok and Facebook are not watched: they may refuse one video and allow the next. An app added to PapaLogin later is closed to `pagecheck` until `account.js` runs again.
+
 ## File structure
 
 ```
@@ -210,6 +243,9 @@ papamonitor/
 ├── watchdog.sh                   # Service health checker with auto-restart
 ├── papawatchdog.service          # Watchdog systemd unit
 ├── papawatchdog.timer            # Watchdog 2-minute timer
+├── outside.py                    # Hourly check of outside services, emails (test_outside.py: its tests)
+├── pagecheck/                    # Daily look at the real pages in a browser
+├── papaoutside.service, .timer   # Their systemd unit and hourly timer
 ├── boot_check.sh                 # Boot classifier
 ├── uptimes.py                    # Uptime records (uptimes.tsv), longest uptimes
 ├── logrotate.conf                # Log rotation template
@@ -219,6 +255,15 @@ papamonitor/
 ```
 
 ## Changelog
+
+### v3.1 (2026-12-26)
+- Checks the outside services that the apps need every hour and the real pages every day, with an email after two failures in a row and a list on the dashboard
+
+### v3.0 (2026-12-24)
+- Shared login of the Papa apps (PapaLogin); changing the settings needs *manage*
+- Settings are checked before saving: they are read by shell scripts, so no value can hold shell syntax
+- Statistics about three times faster: services checked at the same time, fewer programs started, one answer shared for 5 seconds
+- Watchdog asks each app's `/api/health` and also watches PapaRecipes, PapaSecurity and PapaLogin
 
 ### v2.8 (2026-12-06)
 - `monitor.conf` is no longer in git, so pulls never overwrite a host's settings (until now each host's edits conflicted with the committed copy, which also carried precision's `EXTRA_SERVICES`). The defaults ship as `monitor.conf.example`; `setup.sh`, `monitor.sh`, `watchdog.sh` and `boot_check.sh` create `monitor.conf` from it when missing. **Upgrading a checkout:** copy `monitor.conf` aside, `git checkout -- monitor.conf`, pull, then copy it back (the pull deletes the tracked file)

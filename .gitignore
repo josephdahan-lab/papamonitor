@@ -12,3 +12,4 @@ watchdog.log
 uptimes.tsv
 uptimes.tsv.tmp.*
 monitor.conf
+pagecheck/node_modules/

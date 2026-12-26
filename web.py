@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
+import collections
 import http.server
 import json
 import subprocess
 import os
 import re
-from datetime import datetime, timedelta
+import shutil
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 import uptimes
+from papa_auth import PapaAuth, PapaHandler
 
-PORT = 8088
+VERSION = "3.1"
+PORT = int(os.environ.get("PORT", 8088))
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MONITOR_LOG = os.path.join(SCRIPT_DIR, "monitor.log")
 BOOTS_LOG = os.path.join(SCRIPT_DIR, "boots.log")
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "monitor.conf")
+OUTSIDE_FILE = os.path.join(SCRIPT_DIR, "state", "outside.json")
 
 # Whitelist of config keys editable from the web UI. Each entry is
 # (key, type, label, help). The type controls parsing and rendering.
@@ -41,6 +52,10 @@ LIMITS = {
     "CPU_LOAD_WARN": (0.01, 100), "WIFI_WARN": (-120, 0), "INTERVAL": (5, 86400),
 }
 MAX_BODY = 64 * 1024
+
+# The shared login of all Papa apps (see github papalogin). PapaStuff reads /api/stats with its own ticket.
+PAPA = PapaAuth("papamonitor", version=VERSION, manage=[("POST", "/api/config")], services=["/api/stats"],
+                features=[("POST", "/api/config", "Change the settings")])
 
 def read_config():
     """Parse monitor.conf into a {key: value} dict. Unknown lines ignored."""
@@ -126,33 +141,69 @@ def write_config(updates):
     os.replace(tmp, CONFIG_FILE)
     return True
 
-def run_cmd(cmd):
+def run_cmd(*cmd, timeout=10):
+    """Output of a program, "" when it is missing or fails. No shell: nothing here needs one, and each costs time."""
+    if not shutil.which(cmd[0]):
+        return ""
     try:
-        return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, timeout=10).decode().strip()
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout).stdout.decode(errors="replace").strip()
     except Exception:
         return ""
 
+
+def read_file(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def cpu_times():
+    v = [int(x) for x in read_file("/proc/stat").split("\n", 1)[0].split()[1:9]]
+    return sum(v), v[3]  # all, idle
+
+
+def get_cpu_pct():
+    a = cpu_times()
+    time.sleep(0.3)
+    b = cpu_times()
+    return f"{100 * (1 - (b[1] - a[1]) / max(1, b[0] - a[0])):.1f}"
+
+
 def get_live_stats():
-    temp = run_cmd("vcgencmd measure_temp | grep -oP '[0-9.]+'")
-    cpu_pct = run_cmd("top -bn2 -d0.3 | grep '%Cpu' | tail -1 | awk '{print 100 - $8}'")
-    load = run_cmd("cat /proc/loadavg | awk '{print $1, $2, $3}'")
-    mem = run_cmd("free -m | awk '/Mem/{printf \"%d %d\", $3, $2}'").split()
-    swap = run_cmd("free -m | awk '/Swap/{printf \"%d %d\", $3, $2}'").split()
-    uptime_str = run_cmd("uptime -p")
-    uptime_since = run_cmd("uptime -s")
-    wifi = run_cmd("iwconfig wlan0 2>/dev/null | awk -F= '/Signal level/{print $3+0}'")
-    wifi_essid = run_cmd("iwconfig wlan0 2>/dev/null | grep -oP 'ESSID:\"\\K[^\"]+' ")
-    hostname = run_cmd("hostname")
-    ip = run_cmd("hostname -I | awk '{print $1}'")
-    kernel = run_cmd("uname -r")
-    cpu_model = run_cmd("grep -m1 'Model' /proc/cpuinfo | cut -d: -f2").strip() or run_cmd("grep -m1 'model name' /proc/cpuinfo | cut -d: -f2").strip()
-    num_cores = run_cmd("nproc")
-    throttled = run_cmd("vcgencmd get_throttled | cut -d= -f2")
+    vc = run_cmd("vcgencmd", "measure_temp")
+    temp = "".join(re.findall(r"[0-9.]+", vc)[:1])
+    throttled = run_cmd("vcgencmd", "get_throttled").partition("=")[2]
+    load = " ".join(read_file("/proc/loadavg").split()[:3])
+    mem, swap = [], []
+    for line in run_cmd("free", "-m").splitlines():
+        p = line.split()
+        if p[0] == "Mem:":
+            mem = [p[2], p[1]]
+        elif p[0] == "Swap:":
+            swap = [p[2], p[1]]
+    uptime_str = run_cmd("uptime", "-p")
+    uptime_since = run_cmd("uptime", "-s")
+    iw = run_cmd("iwconfig", "wlan0")
+    m = re.search(r"Signal level=(-?\d+)", iw)
+    wifi = m.group(1) if m else ""
+    m = re.search(r'ESSID:"([^"]+)"', iw)
+    wifi_essid = m.group(1) if m else ""
+    hostname = socket.gethostname()
+    ip = (run_cmd("hostname", "-I").split() or [""])[0]
+    kernel = os.uname().release
+    cpuinfo = read_file("/proc/cpuinfo")
+    m = re.search(r"^Model\s*:\s*(.+)$", cpuinfo, re.M) or re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.M)
+    cpu_model = m.group(1).strip() if m else ""
+    num_cores = str(len(os.sched_getaffinity(0)))
+    m = re.search(r'^PRETTY_NAME="?([^"\n]+)', read_file("/etc/os-release"), re.M)
+    os_name = m.group(1) if m else ""
 
     disks = []
-    df_out = run_cmd("df -h --output=source,fstype,size,used,avail,pcent,target | tail -n +2")
-    for line in df_out.splitlines():
-        parts = line.split()
+    df_out = run_cmd("df", "-h", "--output=source,fstype,size,used,avail,pcent,target")
+    for line in df_out.splitlines()[1:]:
+        parts = line.split(None, 6)
         if len(parts) >= 7 and not parts[0].startswith("tmpfs") and not parts[0].startswith("devtmpfs"):
             disks.append({
                 "device": parts[0],
@@ -160,13 +211,13 @@ def get_live_stats():
                 "size": parts[2],
                 "used": parts[3],
                 "avail": parts[4],
-                "pct": int(parts[5].replace("%", "")),
+                "pct": int(parts[5].rstrip("%")) if parts[5][:1].isdigit() else 0,
                 "mount": parts[6],
             })
 
     top_procs = []
-    ps_out = run_cmd("ps aux --sort=-%cpu | head -8")
-    for line in ps_out.splitlines()[1:]:
+    ps_out = run_cmd("ps", "aux", "--sort=-%cpu")
+    for line in ps_out.splitlines()[1:8]:
         parts = line.split(None, 10)
         if len(parts) >= 11:
             top_procs.append({
@@ -175,9 +226,9 @@ def get_live_stats():
             })
 
     return {
-        "hostname": hostname, "ip": ip, "kernel": kernel,
+        "hostname": hostname, "ip": ip, "kernel": kernel, "os": os_name,
         "cpu_model": cpu_model, "num_cores": num_cores,
-        "temp": temp, "cpu_pct": cpu_pct, "load": load,
+        "temp": temp, "load": load,
         "mem_used": mem[0] if mem else "0", "mem_total": mem[1] if len(mem) > 1 else "0",
         "swap_used": swap[0] if swap else "0", "swap_total": swap[1] if len(swap) > 1 else "0",
         "uptime": uptime_str, "uptime_since": uptime_since,
@@ -186,12 +237,10 @@ def get_live_stats():
         "disks": disks, "top_procs": top_procs,
     }
 
-def get_log_history(lines=120):
+def get_log_history(log):
     entries = []
-    try:
-        with open(MONITOR_LOG) as f:
-            all_lines = f.readlines()
-        for line in all_lines[-lines:]:
+    if log:
+        for line in log:
             line = line.strip()
             if "| temp=" not in line:
                 continue
@@ -206,17 +255,13 @@ def get_log_history(lines=120):
                     "mem_used": int(m.group(5)), "mem_total": int(m.group(6)),
                     "disk_pct": int(m.group(7)), "wifi": int(m.group(8)),
                 })
-    except FileNotFoundError:
-        pass
     return entries
 
-def get_old_log_history(lines=1500):
+def get_old_log_history(log):
     """Parse old-format log lines from before the monitor upgrade."""
     entries = []
-    try:
-        with open(MONITOR_LOG) as f:
-            all_lines = f.readlines()
-        for line in all_lines[-lines:]:
+    if log:
+        for line in log:
             line = line.strip()
             if "temp=temp=" in line:
                 m = re.match(
@@ -230,9 +275,17 @@ def get_old_log_history(lines=1500):
                         "mem_used": int(m.group(3)), "mem_total": int(m.group(4)),
                         "disk_pct": 0, "wifi": int(m.group(5)),
                     })
-    except FileNotFoundError:
-        pass
     return entries
+
+_boots = [0, ""]
+
+
+def list_boots():
+    """journalctl reads the whole journal for this: seconds on a small Pi, and it only changes when the computer starts."""
+    if time.time() - _boots[0] > 3600 or not _boots[1]:
+        _boots[:] = time.time(), run_cmd("journalctl", "--list-boots", "--no-pager", timeout=30)
+    return _boots[1]
+
 
 def get_boots():
     boots = []
@@ -241,8 +294,7 @@ def get_boots():
             boots = [l.strip() for l in f.readlines() if l.strip()]
     except FileNotFoundError:
         pass
-    jctl = run_cmd("journalctl --list-boots --no-pager 2>/dev/null")
-    return {"log": boots, "journalctl": jctl}
+    return {"log": boots, "journalctl": list_boots()}
 
 def get_uptimes(n=10):
     """Longest uptimes from uptimes.tsv (written by monitor.sh), plus where the
@@ -266,12 +318,15 @@ def get_uptimes(n=10):
 WATCHED_SERVICES = [
     {"name": "Jellyfin",    "port": 8096, "container": "jellyfin",      "install_path": os.path.expanduser("~/jellyfin")},
     {"name": "Immich",      "port": 2283, "container": "immich_server", "health": "/api/server/ping", "install_path": os.path.expanduser("~/immich-app")},
-    {"name": "PapaBackup",  "port": 9999, "install_path": os.path.expanduser("~/papabackup")},
+    {"name": "PapaBackup",  "port": 9999, "health": "/api/health", "install_path": os.path.expanduser("~/papabackup")},
     {"name": "PapaMonitor", "port": 8088, "self": True},
-    {"name": "PapaStuff",   "port": 80,   "install_path": os.path.expanduser("~/papastuff")},
-    {"name": "PapaFrame",   "port": 8000, "install_path": os.path.expanduser("~/papaframe")},
-    {"name": "PapaStreams", "port": 3000, "install_path": os.path.expanduser("~/papastreams")},
-    {"name": "PapaBookmarks", "port": 6001, "install_path": os.path.expanduser("~/papabookmarks")},
+    {"name": "PapaStuff",   "port": 80,   "health": "/api/health", "install_path": os.path.expanduser("~/papastuff")},
+    {"name": "PapaFrame",   "port": 8000, "health": "/api/health", "install_path": os.path.expanduser("~/papaframe")},
+    {"name": "PapaStreams", "port": 3000, "health": "/api/health", "install_path": os.path.expanduser("~/papastreams")},
+    {"name": "PapaBookmarks", "port": 6001, "health": "/api/health", "install_path": os.path.expanduser("~/papabookmarks")},
+    {"name": "PapaRecipes", "port": 6002, "health": "/api/health", "install_path": os.path.expanduser("~/paparecipes")},
+    {"name": "PapaSecurity", "port": 9998, "health": "/api/health", "install_path": os.path.expanduser("~/papasecurity")},
+    {"name": "PapaLogin",   "port": 9997, "health": "/papa/api/health", "install_path": os.path.expanduser("~/papalogin")},
 ]
 
 def format_uptime(secs):
@@ -304,91 +359,128 @@ def extra_services():
         out.append(svc)
     return out
 
+def is_up(svc):
+    """Up means that it answers: "log in first" or "not found" also comes from a running service."""
+    try:
+        with urllib.request.urlopen(f"http://{svc.get('host', 'localhost')}:{svc['port']}{svc.get('health', '/')}", timeout=5):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def listening_pids():
+    """{port: pid} of everything that listens, with one call instead of one per service."""
+    out = {}
+    for line in run_cmd("sudo", "-n", "ss", "-tlnpH").splitlines():
+        p, m = line.split(), re.search(r"pid=(\d+)", line)
+        if m and len(p) > 3:
+            out.setdefault(p[3].rsplit(":", 1)[-1], m.group(1))
+    return out
+
+
+def running_for(pids):
+    """{pid: seconds}"""
+    rows = run_cmd("ps", "-o", "pid=,etimes=", "-p", ",".join(pids)).splitlines() if pids else []
+    return {p: int(t) for p, t in (r.split() for r in rows)}
+
+
+def containers_up(names):
+    """{container: seconds}"""
+    out = {}
+    text = run_cmd("sudo", "-n", "docker", "inspect", "-f", "{{.Name}} {{.State.StartedAt}}", *names) if names else ""
+    for line in text.splitlines():
+        name, _, started = line.partition(" ")
+        try:
+            out[name.lstrip("/")] = int(time.time() - datetime.strptime(started[:19] + "+0000", "%Y-%m-%dT%H:%M:%S%z").timestamp())
+        except ValueError:
+            pass
+    return out
+
+
 def get_service_status():
-    import urllib.request
-    services = []
+    known = []
     for svc in WATCHED_SERVICES + extra_services():
-        entry = {"name": svc["name"], "port": svc["port"]}
+        paths = [svc["install_path"]] if svc.get("install_path") else []
+        known.append((svc, not paths or any(os.path.exists(p) for p in paths)))
+    here = [svc for svc, installed in known if installed]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        up = dict(zip(map(id, here), pool.map(lambda v: v.get("self") or is_up(v), here)))
+        ports = pool.submit(listening_pids)
+        boxes = pool.submit(containers_up, [v["container"] for v in here if v.get("container")])
+        ports, boxes = ports.result(), boxes.result()
+    pid_of = lambda v: str(os.getpid()) if v.get("self") else ports.get(str(v["port"]))
+    ages = running_for([p for p in (pid_of(v) for v in here if not v.get("host") and not v.get("container")) if p])
+    services = []
+    for svc, installed in known:
+        entry = {"name": svc["name"], "port": svc["port"], "uptime": "—", "pid": "—"}
         if svc.get("host"):
             entry["host"] = svc["host"]
-        if svc.get("self"):
-            entry["status"] = "up"
-            pid = str(os.getpid())
-            entry["pid"] = pid
-            uptime_raw = run_cmd(f"ps -o etimes= -p {pid} 2>/dev/null").strip()
-            entry["uptime"] = format_uptime(int(uptime_raw)) if uptime_raw else "—"
-            services.append(entry)
-            continue
-
-        install_paths = svc.get("install_paths", [])
-        if not install_paths:
-            p = svc.get("install_path")
-            if p:
-                install_paths = [p]
-        installed = not install_paths or any(os.path.exists(p) for p in install_paths)
         if not installed:
             entry["status"] = "n/a"
-            entry["uptime"] = "—"
-            entry["pid"] = "—"
-            services.append(entry)
-            continue
-
-        try:
-            req = urllib.request.urlopen(f"http://{svc.get('host', 'localhost')}:{svc['port']}{svc.get('health','/')}", timeout=5)
-            entry["status"] = "up"
-        except Exception:
-            entry["status"] = "down"
-
-        container = svc.get("container")
-        if svc.get("host"):
-            # Remote service: no local process to inspect.
-            entry["uptime"] = "—"
-            entry["pid"] = "remote"
-        elif container:
-            uptime_raw = run_cmd(
-                "sudo docker inspect -f '{{.State.StartedAt}}' " + container + " 2>/dev/null"
-            ).strip()
-            if uptime_raw and uptime_raw != "":
-                try:
-                    started = datetime.strptime(uptime_raw[:19], "%Y-%m-%dT%H:%M:%S")
-                    delta = datetime.utcnow() - started
-                    entry["uptime"] = format_uptime(int(delta.total_seconds()))
-                    entry["pid"] = container
-                except Exception:
-                    entry["uptime"] = "—"
-                    entry["pid"] = container
-            else:
-                entry["uptime"] = "—"
-                entry["pid"] = "—"
         else:
-            pid = run_cmd(
-                f"sudo ss -tlnp sport = :{svc['port']} | grep -oP 'pid=\\K[0-9]+' | head -1"
-            )
-            if pid:
-                uptime_raw = run_cmd(f"ps -o etimes= -p {pid} 2>/dev/null").strip()
-                if uptime_raw:
-                    entry["uptime"] = format_uptime(int(uptime_raw))
-                else:
-                    entry["uptime"] = "unknown"
-                entry["pid"] = pid
-            else:
-                entry["uptime"] = "—"
-                entry["pid"] = "—"
-
+            entry["status"] = "up" if up[id(svc)] else "down"
+            if svc.get("host"):
+                entry["pid"] = "remote"  # no local process to inspect
+            elif svc.get("container"):
+                if svc["container"] in boxes:
+                    entry["pid"], entry["uptime"] = svc["container"], format_uptime(boxes[svc["container"]])
+            elif pid_of(svc):
+                entry["pid"] = pid_of(svc)
+                entry["uptime"] = format_uptime(ages[entry["pid"]]) if entry["pid"] in ages else "unknown"
         services.append(entry)
     return services
 
 
-def get_warnings(lines=200):
-    warnings = []
+def get_outside():
+    """What outside.py found: outside services and the daily look at the pages. None where it doesn't run."""
     try:
-        with open(MONITOR_LOG) as f:
-            for line in f.readlines()[-lines:]:
-                if "WARNING" in line or "ALERT" in line or "BOOT" in line:
-                    warnings.append(line.strip())
-    except FileNotFoundError:
-        pass
-    return warnings[-30:]
+        with open(OUTSIDE_FILE) as f:
+            s = json.load(f)
+        rows = [{k: c.get(k) for k in ("app", "what", "who", "ok", "says", "at", "since", "fails", "kind")} for c in s["checks"].values()]
+        return {"at": s.get("at"), "late": time.time() - s.get("at", 0) > 3 * 3600, "internet": s.get("internet", True),
+                "checks": sorted(rows, key=lambda c: (c["ok"], c["kind"] == "page", c["app"], c["what"]))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def get_warnings(log):
+    return [line.strip() for line in log if "WARNING" in line or "ALERT" in line or "BOOT" in line][-30:]
+
+
+def all_stats():
+    try:
+        with open(MONITOR_LOG, errors="replace") as f:
+            log = list(collections.deque(f, 1500))
+    except OSError:
+        log = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        services, boots, cpu = pool.submit(get_service_status), pool.submit(get_boots), pool.submit(get_cpu_pct)
+        live = get_live_stats()
+        live["cpu_pct"] = cpu.result()
+        return {
+            "live": live,
+            "services": services.result(),
+            "outside": get_outside(),
+            "history": get_log_history(log[-120:]),
+            "old_history": get_old_log_history(log),
+            "boots": boots.result(),
+            "uptimes": get_uptimes(),
+            "warnings": get_warnings(log[-200:]),
+        }
+
+
+_stats, _stats_lock = [0, None], threading.Lock()
+
+
+def cached_stats():
+    """One answer serves everybody who asks within 5 seconds (several open pages, PapaStuff)."""
+    with _stats_lock:
+        if time.time() - _stats[0] > 5:
+            _stats[1] = all_stats()
+            _stats[0] = time.time()
+        return _stats[1]
 
 
 HTML = r"""<!DOCTYPE html>
@@ -411,7 +503,7 @@ HTML = r"""<!DOCTYPE html>
   .header h1 b { font-weight: 700; }
   .header h1 span { color: var(--accent); }
   .meta { color: var(--dim); font-size: 12px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; padding: 16px 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 16px; padding: 16px 24px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
   .card h2 { font-size: 13px; color: var(--dim); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 12px; }
   .stat-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); }
@@ -495,6 +587,15 @@ HTML = r"""<!DOCTYPE html>
       <thead><tr><th>Service</th><th>Port</th><th>Status</th><th>PID</th><th>Uptime</th></tr></thead>
       <tbody id="services"></tbody>
     </table>
+  </div>
+
+  <div class="card full-width" id="outside-card" hidden>
+    <h2>Outside services and pages</h2>
+    <p class="meta" id="outside-note" style="margin-bottom:8px"></p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>What</th><th>Status</th><th>Checked</th></tr></thead>
+      <tbody id="outside"></tbody>
+    </table></div>
   </div>
 
   <div class="card full-width">
@@ -630,6 +731,21 @@ function drawChart(canvasId, labels, datasets) {
   }
 }
 
+const ago = t => { const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60)); return m < 1 ? 'just now' : m < 90 ? m + ' min ago' : m < 2880 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' days ago'; };
+function showOutside(o) {
+  document.getElementById('outside-card').hidden = !o;
+  if (!o) return;
+  const bad = o.checks.filter(c => !c.ok).length;
+  document.getElementById('outside-note').textContent = o.late ? 'The last round was ' + ago(o.at) + ': the hourly check does not run.'
+    : !o.internet ? 'No internet at the last round, so nothing was judged.' : (bad ? bad + ' of ' + o.checks.length + ' need a look.' : 'All ' + o.checks.length + ' work.') + ' Services are checked every hour or a few times a day, pages once a day and after a change.';
+  document.getElementById('outside').replaceChildren(...o.checks.map(c => {
+    const tr = document.createElement('tr'), cell = (...x) => { const td = document.createElement('td'); td.append(...x); tr.append(td); return td; };
+    const badge = document.createElement('span'); badge.className = 'badge ' + (c.ok ? 'badge-ok' : c.fails > 1 ? 'badge-crit' : 'badge-warn'); badge.textContent = c.ok ? 'Works' : c.fails > 1 ? 'Doesn\u2019t work' : 'Failed once';
+    cell(c.app + ': ' + c.what.replace(/^The /, 'the ') + (c.who ? ' (' + c.who + ')' : '')); cell(badge, c.ok ? '' : ' ' + c.says + ' Since ' + ago(c.since) + '.'); cell(ago(c.at)).style.whiteSpace = 'nowrap';
+    return tr;
+  }));
+}
+
 async function refresh() {
   try {
     const res = await fetch('/api/stats');
@@ -752,6 +868,7 @@ async function refresh() {
       shtml += '<tr><td>' + nameCell + '</td><td>' + (s.host ? esc(s.host) + ':' : '') + s.port + '</td><td>' + badge + '</td><td>' + esc(s.pid || '—') + '</td><td>' + esc(s.uptime || '—') + '</td></tr>';
     }
     document.getElementById('services').innerHTML = shtml;
+    showOutside(d.outside);
 
     // warnings
     let whtml = '';
@@ -838,31 +955,25 @@ document.getElementById('settings-save').addEventListener('click', async () => {
 
 loadSettings();
 </script>
+<script src="/papa-login/bar.js?v=2" defer></script>
 </body>
 </html>"""
 
 
-class Handler(http.server.BaseHTTPRequestHandler):
+class Handler(PapaHandler, http.server.BaseHTTPRequestHandler):
     timeout = 30  # a client that stops talking must not hold a thread forever
 
     def log_message(self, format, *args):
         pass
 
     def end_headers(self):
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
+        if not any(h.lower().startswith(b"cache-control:") for h in getattr(self, "_headers_buffer", [])):
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def _same_site(self):
-        """A change must come from this page, not from another website open in
-        the same browser: JSON only (other sites need a permission this server
-        never gives) and, when the browser says where it comes from, our host."""
-        if self.headers.get_content_type() != "application/json":
-            return False
-        origin = self.headers.get("Origin")
-        return not origin or origin.split("://", 1)[-1] == self.headers.get("Host")
+    def _is_json(self):
+        """Other websites can't send JSON here without a permission this server never gives."""
+        return self.headers.get_content_type() == "application/json"
 
     def _json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -873,16 +984,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not PAPA.handler(self):
+            return
+        self.path = self.path.split("?", 1)[0]
         if self.path == "/api/stats":
-            self._json(200, {
-                "live": get_live_stats(),
-                "services": get_service_status(),
-                "history": get_log_history(120),
-                "old_history": get_old_log_history(1500),
-                "boots": get_boots(),
-                "uptimes": get_uptimes(),
-                "warnings": get_warnings(),
-            })
+            self._json(200, cached_stats())
         elif self.path == "/api/config":
             cfg = read_config()
             self._json(200, {
@@ -900,8 +1006,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if not PAPA.handler(self):
+            return
         if self.path == "/api/config":
-            if not self._same_site():
+            if not self._is_json():
                 self._json(403, {"error": "refused: not sent by this page"})
                 return
             try:
